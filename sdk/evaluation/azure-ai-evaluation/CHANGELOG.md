@@ -2,6 +2,10 @@
 
 ## 1.18.13 (Unreleased)
 
+### Bugs Fixed
+
+- Microsoft-Decision-1.1 refusals now carry the same `decision_model.error_kind` values as Microsoft-Decision-1's. Microsoft-Decision-1.1 refuses a question over its context window with HTTP 413 and the detail `question_context_limit`, now `context_window_exceeded`, and states its other refusals as validation errors such as `{"detail": [{"type": "too_long", "loc": ["body", "questions"], ...}]}`, now named from the first error's location and type, or from the sentence in a `Value error, ...` message: `request_token_limit_exceeded`, `question_limit_exceeded` or `invalid_question`. A Decision HTTP 413 is now a user error, as a 422 is; it was a system error.
+
 ### Other Changes
 
 - Added WARNING-level diagnostics for malformed JSON, missing or unusable judge output, including a cause and SDK-controlled response metadata when available. Diagnostics do not log model response content. JSON-decoding, invalid-output, and score-validation exception messages now include the cause and metadata; existing score fallbacks and exception types are unchanged.

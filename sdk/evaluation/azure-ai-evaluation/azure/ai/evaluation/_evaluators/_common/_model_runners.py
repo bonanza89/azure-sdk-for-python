@@ -59,28 +59,41 @@ _DEFAULT_PROBABILITY_THRESHOLD = 0.75
 # The service adds api_version to every resolved model configuration; the decision endpoint does not use it.
 _IGNORED_CONFIG_KEYS = {"api_version"}
 _ERROR_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,127}")
-# A 422 states its reason only in a ``detail`` sentence, which is never surfaced. These reasons are recognized by the
-# provider's fixed sentence openings, so a quoted question identifier later in the sentence cannot change the kind, and
-# reported as a bounded ``decision_model.error_kind``; any other sentence is ignored. Only the sentence's first
-# characters are read, which hold every opening, so a long question identifier cannot hide the reason.
+# A 413 or 422 states its reason only in a ``detail``, which is never surfaced. A recognized reason is reported as a
+# bounded ``decision_model.error_kind``; anything else is ignored. Microsoft-Decision-1 writes the reason as a sentence,
+# recognized by the provider's fixed opening, so a quoted question identifier later in the sentence cannot change the
+# kind. Only the sentence's first characters are read, which hold every opening, so a long question identifier cannot
+# hide the reason. Microsoft-Decision-1.1 refuses a question over its context window with HTTP 413 and the detail
+# ``question_context_limit``, and states other reasons as a list of validation errors; the first is named from its
+# location and type, or from the same sentence after a ``Value error, `` message prefix.
 _PROVIDER_DETAIL_KINDS = (
     (
-        re.compile(r"invalid model request: Question prompt exceeds the \d+-token context limit\b"),
+        re.compile(r"(?:invalid model request: )?Question prompt exceeds the \d+-token context limit\b"),
         "context_window_exceeded",
     ),
+    (re.compile(r"question_context_limit\Z"), "context_window_exceeded"),
     (
         re.compile(
-            r"invalid TypeSafe request: request is about \d+ tokens; the limit for the state plus all questions is \d+"
+            r"(?:invalid TypeSafe request: )?request is about \d+ tokens; "
+            r"the limit for the state plus all questions is \d+"
         ),
         "request_token_limit_exceeded",
     ),
-    (re.compile(r"invalid TypeSafe request: request has \d+ questions; the limit is \d+"), "question_limit_exceeded"),
-    (re.compile(r"invalid TypeSafe request: invalid [a-z_]+ for question \""), "invalid_question"),
+    (
+        re.compile(r"(?:invalid TypeSafe request: )?request has \d+ questions; the limit is \d+"),
+        "question_limit_exceeded",
+    ),
+    (re.compile(r"(?:invalid TypeSafe request: )?invalid [a-z_]+ for question \""), "invalid_question"),
+    (re.compile(r"(?:invalid TypeSafe request: )?score question \""), "invalid_question"),
 )
+# The prefix a validation error's message carries before the provider's sentence.
+_VALIDATION_MESSAGE_PREFIX = "Value error, "
+# A validation error's location for the questions; a longer location is inside one question.
+_QUESTIONS_LOCATION = ("body", "questions")
 _MAX_PROVIDER_DETAIL_CHARS = 1024
 # Reported when a request exceeds the caller's max_request_bytes or max_state_question_bytes and is not sent.
 _REQUEST_BYTES_EXCEEDED = "request_bytes_exceeded"
-DECISION_ERROR_KINDS = tuple(kind for _, kind in _PROVIDER_DETAIL_KINDS) + (_REQUEST_BYTES_EXCEEDED,)
+DECISION_ERROR_KINDS = tuple(dict.fromkeys(kind for _, kind in _PROVIDER_DETAIL_KINDS)) + (_REQUEST_BYTES_EXCEEDED,)
 
 
 def is_decision_model_config(model_config: Any) -> bool:
@@ -369,17 +382,43 @@ def _provider_error_code(payload: Any) -> Optional[str]:
     return code if isinstance(code, str) and _ERROR_CODE.fullmatch(code) is not None else None
 
 
-def _provider_error_kind(status: int, payload: Any) -> Optional[str]:
-    """Name a 422 that states its reason only in a ``detail`` sentence, from the sentence's fixed opening.
-
-    For example ``{"detail": "invalid model request: Question prompt exceeds the 32768-token context limit"}`` is
-    ``context_window_exceeded``. Any other status or unrecognized sentence returns None and is never surfaced.
-    """
-    detail = payload.get("detail") if status == 422 and isinstance(payload, dict) else None
-    if not isinstance(detail, str):
-        return None
-    opening = detail[:_MAX_PROVIDER_DETAIL_CHARS]
+def _detail_sentence_kind(sentence: str) -> Optional[str]:
+    opening = sentence[:_MAX_PROVIDER_DETAIL_CHARS]
     return next((kind for phrase, kind in _PROVIDER_DETAIL_KINDS if phrase.match(opening)), None)
+
+
+def _validation_error_kind(error: Dict[str, Any]) -> Optional[str]:
+    """Name a validation error inside one question or over the question limit by its location and type, and any other
+    by the sentence in its ``Value error, `` message."""
+    location = error.get("loc")
+    if isinstance(location, list) and tuple(location[: len(_QUESTIONS_LOCATION)]) == _QUESTIONS_LOCATION:
+        if len(location) > len(_QUESTIONS_LOCATION):
+            return "invalid_question"
+        if error.get("type") == "too_long":
+            return "question_limit_exceeded"
+    message = error.get("msg")
+    if isinstance(message, str) and message.startswith(_VALIDATION_MESSAGE_PREFIX):
+        return _detail_sentence_kind(message[len(_VALIDATION_MESSAGE_PREFIX) :])
+    return None
+
+
+def _provider_error_kind(status: int, payload: Any) -> Optional[str]:
+    """Name a 413 or 422 that states its reason only in a ``detail``, from a sentence's fixed opening or from the first
+    validation error.
+
+    For example ``{"detail": "invalid model request: Question prompt exceeds the 32768-token context limit"}`` and a 413
+    ``{"error": "question_context_limit", "detail": "question_context_limit"}`` are ``context_window_exceeded``,
+    ``{"detail": [{"type": "too_long", "loc": ["body", "questions"], "msg": "..."}]}`` is ``question_limit_exceeded``,
+    and ``{"detail": [{"type": "value_error", "loc": ["body"], "msg": "Value error, request is about 87530 tokens; the
+    limit for the state plus all questions is 64000"}]}`` is ``request_token_limit_exceeded``. Any other status or
+    unrecognized detail returns None and is never surfaced.
+    """
+    detail = payload.get("detail") if status in (413, 422) and isinstance(payload, dict) else None
+    if isinstance(detail, str):
+        return _detail_sentence_kind(detail)
+    if isinstance(detail, list) and detail and isinstance(detail[0], dict):
+        return _validation_error_kind(detail[0])
+    return None
 
 
 def _probability(value: Any) -> float:
@@ -432,7 +471,8 @@ def validate_score_answer(answer: Dict[str, Any], levels: int) -> List[float]:
 
 
 class DecisionModelRunner:
-    """Sends prepared evidence and typed questions to a Microsoft-Decision-1 deployment in Foundry.
+    """Sends prepared evidence and typed questions to a Microsoft Decision deployment in Foundry, such as
+    Microsoft-Decision-1 or Microsoft-Decision-1.1.
 
     The model configuration must be tagged ``type="decision"`` and contain the Foundry resource endpoint
     (``azure_endpoint``) and the deployment name (``azure_deployment``). Authentication uses ``api_key`` when
@@ -766,7 +806,8 @@ class DecisionModelRunner:
                     raise _failed("The decision model returned invalid JSON.") from None
                 payload = None
         if status != 200:
-            blame = ErrorBlame.USER_ERROR if status in (400, 401, 403, 404, 422) else ErrorBlame.SYSTEM_ERROR
+            # A 413 refuses the input as too large for the model, which the caller can shorten.
+            blame = ErrorBlame.USER_ERROR if status in (400, 401, 403, 404, 413, 422) else ErrorBlame.SYSTEM_ERROR
             code = _provider_error_code(payload)
             kind = _provider_error_kind(status, payload)
             diagnostic = f" ({code or kind})" if code or kind else ""

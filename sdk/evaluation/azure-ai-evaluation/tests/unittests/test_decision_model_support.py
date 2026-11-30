@@ -521,7 +521,104 @@ class TestDecisionModelRunnerRequests:
         assert str(raised.value) == "(UserError) The decision model returned HTTP 422."
         assert "error_kind" not in raised.value.properties["decision_model"]
 
-    def test_provider_error_code_names_the_message_and_only_a_422_has_a_kind(self, client):
+    @pytest.mark.parametrize(
+        "status,body,kind",
+        [
+            (
+                413,
+                {
+                    "error": "question_context_limit",
+                    "detail": "question_context_limit",
+                    "processed_input_tokens": 40015,
+                    "question_processed_input_tokens": 40015,
+                    "max_question_processed_input_tokens": 32767,
+                },
+                "context_window_exceeded",
+            ),
+            (
+                422,
+                {
+                    "detail": [
+                        {
+                            "type": "value_error",
+                            "loc": ["body"],
+                            "msg": "Value error, request is about 87530 tokens; the limit for the state plus all "
+                            "questions is 64000",
+                        }
+                    ]
+                },
+                "request_token_limit_exceeded",
+            ),
+            (
+                422,
+                {
+                    "detail": [
+                        {
+                            "type": "too_long",
+                            "loc": ["body", "questions"],
+                            "msg": "Dictionary should have at most 255 items after validation, not 256",
+                        }
+                    ]
+                },
+                "question_limit_exceeded",
+            ),
+            (
+                422,
+                {
+                    "detail": [
+                        {
+                            "type": "string_too_short",
+                            "loc": ["body", "questions", "private-question", "noul", "instructions", "constrained-str"],
+                            "msg": "String should have at least 1 character",
+                        },
+                        {
+                            "type": "dict_type",
+                            "loc": ["body", "questions", "private-question", "noul", "instructions", "dict[str,any]"],
+                            "msg": "Input should be a valid dictionary",
+                        },
+                    ]
+                },
+                "invalid_question",
+            ),
+            (
+                422,
+                {
+                    "detail": [
+                        {
+                            "type": "too_short",
+                            "loc": ["body", "questions", "private-question", "score", "criteria"],
+                            "msg": "List should have at least 2 items after validation, not 1",
+                        }
+                    ]
+                },
+                "invalid_question",
+            ),
+            (413, {"error": "question_context_limit"}, None),
+            (413, {"detail": "question_context_limit private-message"}, None),
+            (422, {"detail": [{"type": "too_short", "loc": ["body", "questions"], "msg": "private-message"}]}, None),
+            (422, {"detail": [{"type": "string_type", "loc": ["body", "state"], "msg": "private-message"}]}, None),
+            (422, {"detail": [{"type": "too_long", "loc": "body.questions", "msg": "private-message"}]}, None),
+            (422, {"detail": [{"msg": "Value error, private-message test-key-value"}]}, None),
+            (422, {"detail": [{"msg": 87530}]}, None),
+            (422, {"detail": ["private-message", {"type": "too_long", "loc": ["body", "questions"]}]}, None),
+            (422, {"detail": []}, None),
+        ],
+    )
+    def test_later_decision_release_rejections_are_named_by_the_same_kinds(self, client, status, body, kind):
+        """Microsoft-Decision-1.1 words its refusals differently; they keep Microsoft-Decision-1's kinds and blame."""
+        client.response = FakeResponse(status, json.dumps(body).encode())
+        with pytest.raises(EvaluationException) as raised:
+            run(DecisionModelRunner(DECISION_CONFIG, max_retries=0))
+        diagnostic = f" ({kind})" if kind else ""
+        assert str(raised.value) == f"(UserError) The decision model returned HTTP {status}{diagnostic}."
+        assert raised.value.blame == ErrorBlame.USER_ERROR
+        assert raised.value.properties["decision_model"].get("error_kind") == kind
+        persisted = json.dumps(raised.value.properties) + str(raised.value) + raised.value.internal_message
+        assert "private" not in persisted and "test-key-value" not in persisted
+        assert "87530" not in persisted and "32767" not in persisted and "40015" not in persisted
+        assert len(client.calls) == 1
+
+    def test_provider_error_code_names_the_message_and_a_400_has_no_kind(self, client):
         body = {
             "error": {"code": "unsupported_request_argument", "message": "private-message"},
             "detail": "invalid model request: Question prompt exceeds the 32768-token context limit",
@@ -540,6 +637,8 @@ class TestDecisionModelRunnerRequests:
             "value must not be empty",
             'invalid TypeSafe request: invalid criteria for question "request has 300 questions; the limit is 255": '
             "value must not be empty",
+            'invalid TypeSafe request: score question "request has 300 questions; the limit is 255" must have between '
+            "2 and 10 levels",
         ],
     )
     def test_a_quoted_question_identifier_cannot_change_the_kind(self, client, detail):
